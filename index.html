@@ -4,7 +4,7 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Мой Бот</title>
-    <!-- Параметры подключаются отдельным файлом -->
+    <!-- Параметры бота подключаются отдельным файлом -->
     <script src="config.js"></script>
     <style>
         body { font-family: sans-serif; background: #f0f2f5; display: flex; justify-content: center; padding-top: 40px; margin: 0; }
@@ -25,11 +25,12 @@
 <div class="chat-container">
     <div class="header" id="header"></div>
     <div class="messages" id="messages"></div>
-    <div class="input-area">
+    <div class="input-area" id="inputArea">
         <input type="text" id="userInput" placeholder="Введите сообщение..." autofocus>
         <button onclick="sendMessage()">Отправить</button>
     </div>
 </div>
+
 <script>
     const messagesDiv = document.getElementById('messages');
     const inputField  = document.getElementById('userInput');
@@ -39,7 +40,7 @@
         try {
             const raw = localStorage.getItem(CONFIG.memory_key);
             if (raw) return JSON.parse(raw);
-        } catch (e) {}
+        } catch (e) { /* повреждённые данные — начинаем заново */ }
         return { facts: [], history: [] };
     }
     function saveMemory(mem) {
@@ -47,10 +48,11 @@
     }
     function pick(arr) { return arr[Math.floor(Math.random() * arr.length)]; }
 
-    // ---------- Локальные навыки (без API) ----------
+    // ---------- Локальные навыки (работают без API, мгновенно) ----------
     function localSkills(mem, text) {
-        const S = CONFIG.skills;
+        const S = CONFIG.skills || {};
 
+        // --- Память ---
         if (S.memory && text.toLowerCase().startsWith("запомни:")) {
             const fact = text.slice(8).trim();
             if (!fact) return "Что именно запомнить? Формат: запомни: <текст>";
@@ -68,78 +70,105 @@
             saveMemory(mem);
             return "Память фактов очищена.";
         }
+
+        // --- Калькулятор ---
         if (S.calculator) {
-            const pct = text.match(/сколько(?: будет)? (\d+(?:[.,]\d+)?)\s*% от (\d+(?:[.,]\d+)?)/);
+            const pct = text.match(/сколько(?: будет)? (\d+(?:[.,]\d+)?)\s*% от (\d+(?:[.,]\d+)?)/i);
             if (pct) {
                 const v = (+pct[1].replace(",", ".") / 100) * +pct[2].replace(",", ".");
                 return pct[1] + "% от " + pct[2] + " = " + Math.round(v * 100) / 100;
             }
-            if (/^[-0-9(][0-9+\-*/()., %^]*$/.test(text.trim())) {
+            // Чистое математическое выражение — считаем сразу, без API
+            const expr = text.trim().replace(/,/g, '.');
+            if (/^[-0-9(][0-9+\-*/(). %^]*$/.test(expr) && /[+\-*/^%]/.test(expr)) {
                 try {
-                    const r = Function('"use strict"; return (' + text.replace(/\^/g, '**').replace(/,/g, '.') + ')')();
-                    if (typeof r === "number" && isFinite(r)) return text + " = " + Math.round(r * 1e10) / 1e10;
+                    const r = Function('"use strict"; return (' + expr.replace(/\^/g, '**') + ')')();
+                    if (typeof r === "number" && isFinite(r)) {
+                        return text + " = " + Math.round(r * 1e10) / 1e10;
+                    }
                 } catch (e) {}
             }
         }
+
+        // --- Случайности ---
         if (S.random) {
             if (/кубик/i.test(text)) return "Выпало: " + (1 + Math.floor(Math.random() * 6)) + " 🎲";
             if (/монетк|орел или решка/i.test(text)) return pick(["Орёл!", "Решка!"]);
         }
+
+        // --- Время ---
         if (S.time && /который час|сколько времени/i.test(text)) {
             return "Сейчас " + new Date().toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit" });
         }
-        return null; // локально не справились — дальше в LLM
+
+        return null; // локально не справились — передаём дальше
     }
 
     // ---------- Запрос к языковой модели ----------
     async function askLLM(mem, userText) {
         const L = CONFIG.llm;
-        const messages = [{ role: "system", content: L.system_prompt }];
 
-        // Отдаём модели запомненные факты — это и есть «долговременная память»
+        // Системный промпт + запомненные факты = «характер» и «долговременная память»
+        let systemText = L.system_prompt;
         if (mem.facts.length) {
-            messages.push({ role: "system", content: "Факты, которые запомнил пользователь:\n" + mem.facts.join("\n") });
+            systemText += "\n\nФакты, которые запомнил пользователь:\n" + mem.facts.join("\n");
         }
-        // Короткая история диалога для контекста
-        if (L.use_history) {
-            mem.history.slice(-10).forEach(m => messages.push({ role: m.role, content: m.text }));
-        }
-        messages.push({ role: "user", content: userText });
 
+        // --- OpenRouter: POST с ключом ---
         if (L.provider === "openrouter") {
             const key = localStorage.getItem("openrouter_key");
-            if (!key) return "SET_KEY_NEEDED"; // сигнал, что нужен ключ
+            if (!key) return "SET_KEY_NEEDED";
+
             const res = await fetch(L.openrouter_url, {
                 method: "POST",
                 headers: {
                     "Authorization": "Bearer " + key,
                     "Content-Type": "application/json"
                 },
-                body: JSON.stringify({ model: L.openrouter_model, messages, max_tokens: L.max_tokens })
+                body: JSON.stringify({
+                    model: L.openrouter_model,
+                    messages: [{ role: "system", content: systemText },
+                               { role: "user", content: userText }],
+                    max_tokens: L.max_tokens
+                })
             });
             if (!res.ok) throw new Error("HTTP " + res.status);
             const data = await res.json();
             return data.choices[0].message.content.trim();
         }
 
-        // Pollinations: OpenAI-совместимый эндпоинт
-        const res = await fetch(L.pollinations_url, {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ model: L.pollinations_model, messages })
-        });
+        // --- Pollinations: GET с промптом в URL (без ключа) ---
+        // Короткую историю диалога подмешиваем в текст промпта
+        let conversation = "";
+        if (L.use_history) {
+            mem.history.slice(-6).forEach(m => {
+                conversation += (m.role === "user" ? "Пользователь: " : "Бот: ") + m.text + "\n";
+            });
+        }
+        const prompt = systemText +
+            (conversation ? "\n\nИстория диалога:\n" + conversation : "") +
+            "\nПользователь: " + userText + "\nБот:";
+
+        const url = L.pollinations_url + "/" + encodeURIComponent(prompt) +
+            "?model=" + encodeURIComponent(L.pollinations_model);
+
+        const res = await fetch(url);
         if (!res.ok) throw new Error("HTTP " + res.status);
-        const data = await res.json();
-        return data.choices[0].message.content.trim();
+
+        // Pollinations возвращает обычный текст, а не JSON
+        const answer = await res.text();
+        return answer.trim();
     }
 
-    // ---------- Интенты (страховка, если API упал) ----------
+    // ---------- Интенты из конфига (страховка, если API недоступен) ----------
     function intentReply(text) {
         const t = text.toLowerCase();
-        for (const intent of CONFIG.intents) {
-            if (intent.keys.some(k => t.includes(k))) return pick(intent.answers);
+        if (Array.isArray(CONFIG.intents)) {
+            for (const intent of CONFIG.intents) {
+                if (intent.keys.some(k => t.includes(k))) return pick(intent.answers);
+            }
         }
-        return pick(CONFIG.fallback);
+        return pick(CONFIG.fallback || ["Хм, не понял. Напиши «помощь»."]);
     }
 
     // ---------- Интерфейс ----------
@@ -160,24 +189,22 @@
         const mem = loadMemory();
         mem.history.push({ role: "user", text: text });
 
-        // 1. Сначала локальные навыки — мгновенно
+        // 1. Сначала локальные навыки — мгновенно и бесплатно
         let reply = localSkills(mem, text);
 
-        // 2. Затем языковая модель
-        if (!reply && CONFIG.llm.enabled) {
+        // 2. Если локально не справились — языковая модель
+        if (!reply && CONFIG.llm && CONFIG.llm.enabled) {
             addMessage("Думаю...", 'bot');
             const thinking = messagesDiv.lastChild;
             try {
                 reply = await askLLM(mem, text);
                 if (reply === "SET_KEY_NEEDED") {
-                    reply = "Для работы через OpenRouter нужен API-ключ. " +
-                            "Получите его на openrouter.ai и вставьте в поле под чатом — " +
-                            "он сохранится только в вашем браузере.";
+                    reply = "Для работы через OpenRouter нужен API-ключ. Получите его на openrouter.ai и вставьте в поле под чатом — он сохранится только в вашем браузере.";
                 }
                 thinking.remove();
             } catch (e) {
                 thinking.remove();
-                reply = intentReply(text); // API недоступен — включаем страховку
+                reply = intentReply(text); // API упал — включаем страховку
             }
         }
         if (!reply) reply = intentReply(text);
@@ -191,24 +218,31 @@
 
     inputField.addEventListener('keydown', e => { if (e.key === 'Enter') sendMessage(); });
 
-    // Поле для ключа OpenRouter (видно только если выбран этот провайдер)
-    if (CONFIG.llm.provider === "openrouter") {
+    // Поле для ключа OpenRouter (показываем только для этого провайдера)
+    if (CONFIG.llm && CONFIG.llm.provider === "openrouter") {
         const keyWrap = document.createElement('div');
         keyWrap.className = 'input-area';
-        keyWrap.innerHTML = '<input type="password" id="apiKey" placeholder="API-ключ OpenRouter (sk-or-...)" ' +
-            'style="background:#fff" value="' + (localStorage.getItem("openrouter_key") || '') + '">';
-        inputField.parentElement.parentElement.appendChild(keyWrap);
-        document.getElementById('apiKey').addEventListener('change', e => {
+        const keyInput = document.createElement('input');
+        keyInput.type = 'password';
+        keyInput.id = 'apiKey';
+        keyInput.placeholder = 'API-ключ OpenRouter (sk-or-...)';
+        keyInput.value = localStorage.getItem("openrouter_key") || '';
+        keyInput.addEventListener('change', e => {
             localStorage.setItem("openrouter_key", e.target.value.trim());
         });
+        keyWrap.appendChild(keyInput);
+        document.getElementById('inputArea').parentElement.appendChild(keyWrap);
     }
 
-    // Инициализация
-    document.getElementById('header').textContent = CONFIG.name + " (LLM: " + CONFIG.llm.provider + ")";
+    // ---------- Инициализация ----------
+    const providerName = (CONFIG.llm && CONFIG.llm.enabled) ? CONFIG.llm.provider : "локальные навыки";
+    document.getElementById('header').textContent = CONFIG.name + " (" + providerName + ")";
+
     const mem = loadMemory();
     mem.history.slice(-12).forEach(m => addMessage(m.text, m.role));
-    if (!mem.history.length)
-        addMessage("Привет! Теперь я думаю с помощью языковой модели. Спроси меня о чём угодно!", 'bot');
+    if (!mem.history.length) {
+        addMessage("Привет! Я " + CONFIG.name + ". Напиши «помощь», чтобы увидеть команды!", 'bot');
+    }
 </script>
 
 </body>
