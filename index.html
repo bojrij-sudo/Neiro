@@ -2,12 +2,16 @@
 <html lang="ru">
 <head>
     <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Мой Бот</title>
+    <!-- Параметры подключаются отдельным файлом -->
+    <script src="config.js"></script>
     <style>
-        body { font-family: sans-serif; background: #f0f2f5; display: flex; justify-content: center; padding-top: 50px; }
-        .chat-container { width: 400px; background: white; border-radius: 10px; box-shadow: 0 4px 6px rgba(0,0,0,0.1); overflow: hidden; display: flex; flex-direction: column; height: 600px; }
-        .messages { flex: 1; padding: 20px; overflow-y: auto; background: #fff; }
-        .message { margin-bottom: 15px; padding: 10px; border-radius: 8px; max-width: 80%; word-wrap: break-word; }
+        body { font-family: sans-serif; background: #f0f2f5; display: flex; justify-content: center; padding-top: 40px; margin: 0; }
+        .chat-container { width: 420px; max-width: 95vw; background: white; border-radius: 10px; box-shadow: 0 4px 6px rgba(0,0,0,0.1); overflow: hidden; display: flex; flex-direction: column; height: 600px; }
+        .header { padding: 15px; background: #007bff; color: white; font-weight: bold; }
+        .messages { flex: 1; padding: 20px; overflow-y: auto; background: #fff; display: flex; flex-direction: column; }
+        .message { margin-bottom: 15px; padding: 10px 14px; border-radius: 8px; max-width: 80%; word-wrap: break-word; white-space: pre-wrap; }
         .user { background: #e3f2fd; align-self: flex-end; }
         .bot { background: #ffffff; border: 1px solid #ddd; align-self: flex-start; }
         .input-area { padding: 15px; background: #f5f5f5; display: flex; gap: 10px; }
@@ -19,19 +23,82 @@
 <body>
 
 <div class="chat-container">
-    <div class="messages" id="messages">
-        <div class="message bot">Привет! Я бот. Напиши что-нибудь.</div>
-    </div>
+    <div class="header" id="header"></div>
+    <div class="messages" id="messages"></div>
     <div class="input-area">
-        <input type="text" id="userInput" placeholder="Введите сообщение..." onkeypress="handleEnter(event)">
+        <input type="text" id="userInput" placeholder="Введите сообщение..." autofocus>
         <button onclick="sendMessage()">Отправить</button>
     </div>
 </div>
 
 <script>
     const messagesDiv = document.getElementById('messages');
-    const inputField = document.getElementById('userInput');
+    const inputField  = document.getElementById('userInput');
 
+    // ---------- Память ----------
+    function loadMemory() {
+        try {
+            const raw = localStorage.getItem(CONFIG.memory_key);
+            if (raw) return JSON.parse(raw);
+        } catch (e) { /* повреждённые данные — начинаем заново */ }
+        return { facts: [], history: [] };
+    }
+
+    function saveMemory(mem) {
+        localStorage.setItem(CONFIG.memory_key, JSON.stringify(mem));
+    }
+
+    // ---------- «Мозг»: работает по CONFIG, не по коду ----------
+    function think(mem, userText) {
+        const text = userText.trim().toLowerCase();
+
+        // Действия из конфига
+        if (Object.prototype.hasOwnProperty.call(CONFIG.actions, text)) {
+            const action = CONFIG.actions[text];
+            switch (action) {
+                case "CMD_CLEAR_MEMORY":
+                    mem.facts = []; mem.history = [];
+                    saveMemory(mem);
+                    return "Память очищена.";
+                case "CMD_SHOW_MEMORY":
+                    return mem.facts.length
+                        ? "Вот что я помню:\n" + mem.facts.map(f => "- " + f).join("\n")
+                        : "Я пока ничего не запомнила.";
+                case "CMD_TIME":
+                    return "Сейчас " + new Date().toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit" });
+                default:
+                    return action; // готовая фраза-ответ
+            }
+        }
+
+        // Запоминание фактов
+        if (text.startsWith("запомни:")) {
+            const fact = userText.split(":").slice(1).join(":").trim();
+            if (!fact) return "Что именно запомнить? Формат: запомни: <текст>";
+            mem.facts.push(fact);
+            saveMemory(mem);
+            return 'Запомнила: "' + fact + '".';
+        }
+
+        // Обычный ответ на основе «характера»
+        mem.history.push({ role: "user", text: userText });
+        let reply;
+        if (mem.history.length > 1) {
+            reply = "Ты сказал: «" + userText + "». " +
+                    "Учту это. Кстати, я пока простой бот — напиши «помощь», чтобы увидеть команды.";
+        } else {
+            reply = "Рада знакомству! Напиши «помощь», чтобы увидеть команды.";
+        }
+        mem.history.push({ role: "bot", text: reply });
+
+        if (mem.history.length > CONFIG.max_history) {
+            mem.history = mem.history.slice(-CONFIG.max_history);
+        }
+        saveMemory(mem);
+        return reply;
+    }
+
+    // ---------- Интерфейс ----------
     function addMessage(text, sender) {
         const msgDiv = document.createElement('div');
         msgDiv.classList.add('message', sender);
@@ -40,30 +107,28 @@
         messagesDiv.scrollTop = messagesDiv.scrollHeight;
     }
 
-    async function sendMessage() {
+    function sendMessage() {
         const text = inputField.value.trim();
         if (!text) return;
 
         addMessage(text, 'user');
         inputField.value = '';
 
-        try {
-            const response = await fetch('/', {
-                method: 'POST',
-                headers: {'Content-Type': 'application/x-www-form-urlencoded'},
-                body: 'message=' + encodeURIComponent(text)
-            });
-            const botResponse = await response.text();
-            addMessage(botResponse, 'bot');
-        } catch (error) {
-            console.error('Ошибка:', error);
-            addMessage('Ошибка соединения с ботом.', 'bot');
-        }
+        const mem = loadMemory();
+        const reply = think(mem, text);
+        addMessage(reply, 'bot');
     }
 
-    function handleEnter(e) {
+    inputField.addEventListener('keydown', e => {
         if (e.key === 'Enter') sendMessage();
-    }
+    });
+
+    // Инициализация
+    document.getElementById('header').textContent = CONFIG.name;
+    const mem = loadMemory();
+    // Восстанавливаем последнюю историю диалога
+    mem.history.slice(-10).forEach(m => addMessage(m.text, m.role));
+    if (!mem.history.length) addMessage("Привет! Я " + CONFIG.name + ". " + CONFIG.persona, 'bot');
 </script>
 
 </body>
