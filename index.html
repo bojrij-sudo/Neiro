@@ -30,7 +30,6 @@
         <button onclick="sendMessage()">Отправить</button>
     </div>
 </div>
-
 <script>
     const messagesDiv = document.getElementById('messages');
     const inputField  = document.getElementById('userInput');
@@ -40,62 +39,96 @@
         try {
             const raw = localStorage.getItem(CONFIG.memory_key);
             if (raw) return JSON.parse(raw);
-        } catch (e) { /* повреждённые данные — начинаем заново */ }
+        } catch (e) {}
         return { facts: [], history: [] };
     }
-
     function saveMemory(mem) {
         localStorage.setItem(CONFIG.memory_key, JSON.stringify(mem));
     }
+    function pick(arr) { return arr[Math.floor(Math.random() * arr.length)]; }
 
-    // ---------- «Мозг»: работает по CONFIG, не по коду ----------
+    // ---------- Навыки ----------
+    function calc(expr) {
+        // Разрешаем только цифры и знаки арифметики — никакого eval-зла
+        const clean = expr.replace(/,/g, '.');
+        if (!/^[0-9+\-*/(). %^]+$/.test(clean)) return null;
+        try {
+            const value = Function('"use strict"; return (' + clean.replace(/\^/g, '**') + ')')();
+            if (typeof value !== 'number' || !isFinite(value)) return null;
+            return Math.round(value * 1e10) / 1e10;
+        } catch (e) { return null; }
+    }
+
     function think(mem, userText) {
         const text = userText.trim().toLowerCase();
+        const S = CONFIG.skills;
 
-        // Действия из конфига
-        if (Object.prototype.hasOwnProperty.call(CONFIG.actions, text)) {
-            const action = CONFIG.actions[text];
-            switch (action) {
-                case "CMD_CLEAR_MEMORY":
-                    mem.facts = []; mem.history = [];
-                    saveMemory(mem);
-                    return "Память очищена.";
-                case "CMD_SHOW_MEMORY":
-                    return mem.facts.length
-                        ? "Вот что я помню:\n" + mem.facts.map(f => "- " + f).join("\n")
-                        : "Я пока ничего не запомнила.";
-                case "CMD_TIME":
-                    return "Сейчас " + new Date().toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit" });
-                default:
-                    return action; // готовая фраза-ответ
-            }
-        }
-
-        // Запоминание фактов
-        if (text.startsWith("запомни:")) {
+        // --- Память ---
+        if (S.memory && text.startsWith("запомни:")) {
             const fact = userText.split(":").slice(1).join(":").trim();
             if (!fact) return "Что именно запомнить? Формат: запомни: <текст>";
             mem.facts.push(fact);
             saveMemory(mem);
-            return 'Запомнила: "' + fact + '".';
+            return 'Запомнила: «' + fact + '».';
+        }
+        if (S.memory && (text.includes("что ты помнишь") || text.includes("что помнишь"))) {
+            if (!mem.facts.length) return "Пока не запомнила ничего. Скажи: «запомни: ...»";
+            return "Вот что я помню:\n" + mem.facts.map(f => "- " + f).join("\n");
+        }
+        if (S.memory && text.includes("забудь всё")) {
+            mem.facts = [];
+            saveMemory(mem);
+            return "Готово — память фактов очищена.";
+        }
+        if (S.memory && text.startsWith("что такое ")) {
+            const q = text.replace("что такое ", "").replace(/[?.!]/g, "").trim();
+            const hits = mem.facts.filter(f => f.toLowerCase().includes(q));
+            if (hits.length) return "Из моих записей:\n" + hits.join("\n");
         }
 
-        // Обычный ответ на основе «характера»
-        mem.history.push({ role: "user", text: userText });
-        let reply;
-        if (mem.history.length > 1) {
-            reply = "Ты сказал: «" + userText + "». " +
-                    "Учту это. Кстати, я пока простой бот — напиши «помощь», чтобы увидеть команды.";
-        } else {
-            reply = "Рада знакомству! Напиши «помощь», чтобы увидеть команды.";
+        // --- Калькулятор ---
+        if (S.calculator) {
+            const pct = text.match(/сколько(?: будет)? (\d+(?:[.,]\d+)?)\s*% от (\d+(?:[.,]\d+)?)/);
+            if (pct) {
+                const v = (+pct[1].replace(",", ".") / 100) * +pct[2].replace(",", ".");
+                return pct[1] + "% от " + pct[2] + " = " + Math.round(v * 100) / 100;
+            }
+            const math = text.match(/^[-0-9(][0-9+\-*/()., %^]*$/);
+            if (math) {
+                const r = calc(text);
+                if (r !== null) return text + " = " + r;
+            }
+            if (/^(посчитай|сколько будет)/.test(text)) {
+                const r = calc(text.replace(/^(посчитай:?|сколько будет:?)/i, "").trim());
+                if (r !== null) return "Получается: " + r;
+            }
         }
-        mem.history.push({ role: "bot", text: reply });
 
-        if (mem.history.length > CONFIG.max_history) {
-            mem.history = mem.history.slice(-CONFIG.max_history);
+        // --- Случайности ---
+        if (S.random) {
+            if (text === "кубик" || text.includes("брось кубик"))
+                return "Выпало: " + (1 + Math.floor(Math.random() * 6)) + " 🎲";
+            if (text === "монетка" || text.includes("монетк") || text.includes("орел или решка"))
+                return pick(["Орёл!", "Решка!"]);
+            const rnd = text.match(/случайное число(?: от (\d+) до (\d+))?/);
+            if (rnd) {
+                const a = rnd[1] ? +rnd[1] : 0, b = rnd[2] ? +rnd[2] : 100;
+                return "Твоё число: " + (Math.min(a, b) + Math.floor(Math.random() * (Math.abs(b - a) + 1)));
+            }
         }
-        saveMemory(mem);
-        return reply;
+
+        // --- Время ---
+        if (S.time && (text.includes("который час") || text.includes("сколько времени"))) {
+            return "Сейчас " + new Date().toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit" });
+        }
+
+        // --- Интенты из конфига ---
+        for (const intent of CONFIG.intents) {
+            if (intent.keys.some(k => text.includes(k))) return pick(intent.answers);
+        }
+
+        // --- Fallback ---
+        return pick(CONFIG.fallback);
     }
 
     // ---------- Интерфейс ----------
@@ -110,25 +143,27 @@
     function sendMessage() {
         const text = inputField.value.trim();
         if (!text) return;
-
         addMessage(text, 'user');
         inputField.value = '';
 
         const mem = loadMemory();
+        mem.history.push({ role: "user", text: text });
         const reply = think(mem, text);
+        mem.history.push({ role: "bot", text: reply });
+        if (mem.history.length > CONFIG.max_history)
+            mem.history = mem.history.slice(-CONFIG.max_history);
+        saveMemory(mem);
         addMessage(reply, 'bot');
     }
 
-    inputField.addEventListener('keydown', e => {
-        if (e.key === 'Enter') sendMessage();
-    });
+    inputField.addEventListener('keydown', e => { if (e.key === 'Enter') sendMessage(); });
 
-    // Инициализация
+    // Инициализация: восстановить диалог
     document.getElementById('header').textContent = CONFIG.name;
     const mem = loadMemory();
-    // Восстанавливаем последнюю историю диалога
-    mem.history.slice(-10).forEach(m => addMessage(m.text, m.role));
-    if (!mem.history.length) addMessage("Привет! Я " + CONFIG.name + ". " + CONFIG.persona, 'bot');
+    mem.history.slice(-12).forEach(m => addMessage(m.text, m.role));
+    if (!mem.history.length)
+        addMessage("Привет! Я " + CONFIG.name + ". " + CONFIG.persona + " Напиши «помощь»!", 'bot');
 </script>
 
 </body>
